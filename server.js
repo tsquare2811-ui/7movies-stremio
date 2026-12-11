@@ -2,6 +2,17 @@ const { addonBuilder, serveHTTP } = require("stremio-addon-sdk");
 const axios = require("axios");
 const cheerio = require("cheerio");
 
+const fs = require("fs");
+const envFile = ".env";
+if (fs.existsSync(envFile)) {
+  for (const line of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*TMDB_API_KEY\s*=\s*(.*?)\s*$/);
+    if (m && !process.env.TMDB_API_KEY) process.env.TMDB_API_KEY = m[1].replace(/^["']|["']$/g, "");
+  }
+}
+const TMDB_API_KEY = process.env.TMDB_API_KEY || "";
+
+
 const BASE = "https://7movies.mn";
 const PORT = process.env.PORT || 7001;
 const LANGUAGES = [
@@ -20,6 +31,21 @@ const http = axios.create({
   timeout: 20000,
   headers: { "User-Agent": "Mozilla/5.0" }
 });
+
+const tmdbHttp = axios.create({
+  baseURL: "https://api.themoviedb.org/3",
+  timeout: 20000,
+  params: { api_key: TMDB_API_KEY }
+});
+
+async function tmdbGet(path, params = {}) {
+  if (!TMDB_API_KEY) throw new Error("TMDB_API_KEY is missing");
+  const key = "tmdb:" + path + ":" + JSON.stringify(params);
+  return cached(key, async () => {
+    const { data } = await tmdbHttp.get(path, { params });
+    return data;
+  });
+}
 
 async function cached(key, fn) {
   const old = cache.get(key);
@@ -43,39 +69,77 @@ async function discover(lang, type, page, sort = "newest") {
 
 async function getCatalog(lang, type, skip) {
   const pageSize = 20;
-
-  if (lang !== "all") {
-    const page = Math.floor(skip / pageSize) + 1;
-    const data = await discover(lang, type, page, "newest");
-    return (data.items || []).map(item => toMeta(item, lang));
-  }
-
   const pagesNeeded = Math.floor((skip + pageSize - 1) / pageSize) + 1;
+  const languages = lang === "all"
+    ? LANGUAGES.map(x => x.code)
+    : [lang];
 
-  const results = await Promise.all(
-    LANGUAGES.map(async language => {
-      const pages = await Promise.all(
-        Array.from({ length: pagesNeeded }, (_, i) =>
-          discover(language.code, type, i + 1, "newest")
-        )
-      );
+  const results = await Promise.all(languages.map(async language => {
+    const pages = Array.from({ length: pagesNeeded }, (_, i) => i + 1);
 
-      return pages.flatMap(data =>
-        (data.items || []).map(item => ({
-          item,
-          language: language.code
-        }))
-      );
-    })
-  );
+    const [sitePages, tmdbPages] = await Promise.all([
+      Promise.all(pages.map(async page => {
+        try {
+          return await discover(language, type, page, "newest");
+        } catch (e) {
+          console.error("7Movies discovery error:", language, e.message);
+          return { items: [] };
+        }
+      })),
+      Promise.all(pages.map(async page => {
+        try {
+          const sort = type === "tv"
+            ? "first_air_date.desc"
+            : "primary_release_date.desc";
+          return await tmdbGet("/discover/" + type, {
+            with_original_language: language,
+            sort_by: sort,
+            page
+          });
+        } catch (e) {
+          console.error("TMDB discovery error:", language, e.response?.status || e.message);
+          return { results: [] };
+        }
+      }))
+    ]);
+
+    const entries = [];
+
+    for (const data of sitePages) {
+      for (const item of data.items || []) {
+        entries.push({ item, language, source: "7movies" });
+      }
+    }
+
+    for (const data of tmdbPages) {
+      for (const item of data.results || []) {
+        entries.push({
+          item: {
+            id: item.id,
+            mediaType: type,
+            title: item.name || item.title || item.original_name || item.original_title,
+            poster: imageUrl(item.poster_path, "w500"),
+            backdrop: imageUrl(item.backdrop_path, "w1280"),
+            releaseDate: item.first_air_date || item.release_date || "",
+            year: (item.first_air_date || item.release_date || "").slice(0, 4),
+            rating: item.vote_average
+          },
+          language,
+          source: "tmdb"
+        });
+      }
+    }
+
+    return entries;
+  }));
 
   const merged = new Map();
 
   for (const entries of results) {
     for (const entry of entries) {
-      if (!merged.has(entry.item.id)) {
-        merged.set(entry.item.id, entry);
-      }
+      const id = String(entry.item.id);
+      const old = merged.get(id);
+      if (!old || entry.source === "7movies") merged.set(id, entry);
     }
   }
 
@@ -203,51 +267,110 @@ async function getSeriesVideos(tmdbId, ld, $) {
   return videos;
 }
 
+async function getTmdbMeta(type, tmdbId, id) {
+  const media = type === "movie" ? "movie" : "tv";
+  const data = await tmdbGet("/" + media + "/" + tmdbId, {
+    append_to_response: "credits,videos"
+  });
+
+  const meta = {
+    id,
+    type,
+    name: data.name || data.title || data.original_name || data.original_title,
+    description: data.overview || undefined,
+    poster: imageUrl(data.poster_path),
+    background: imageUrl(data.backdrop_path),
+    releaseInfo: (data.first_air_date || data.release_date || "").slice(0, 4) || undefined,
+    genres: (data.genres || []).map(x => x.name),
+    imdbRating: data.vote_average ? String(data.vote_average) : undefined,
+    cast: (data.credits?.cast || []).slice(0, 20).map(x => x.name),
+    director: type === "movie"
+      ? (data.credits?.crew || []).filter(x => x.job === "Director").map(x => x.name)
+      : undefined,
+    runtime: type === "movie" && data.runtime
+      ? data.runtime + " min"
+      : undefined,
+    trailers: (data.videos?.results || [])
+      .filter(x => x.site === "YouTube" && x.type === "Trailer")
+      .slice(0, 3)
+      .map(x => ({ source: x.key, type: "Trailer" })),
+    videos: []
+  };
+
+  if (type === "series") {
+    const seasons = (data.seasons || [])
+      .filter(x => x.season_number > 0 && x.episode_count > 0);
+
+    const seasonResults = await Promise.all(seasons.map(async season => {
+      try {
+        return await tmdbGet("/tv/" + tmdbId + "/season/" + season.season_number);
+      } catch (e) {
+        console.error("TMDB season error:", season.season_number, e.message);
+        return { episodes: [] };
+      }
+    }));
+
+    for (let i = 0; i < seasonResults.length; i++) {
+      for (const ep of seasonResults[i].episodes || []) {
+        meta.videos.push({
+          id: "7m:episode:" + tmdbId + ":" + ep.season_number + ":" + ep.episode_number,
+          title: ep.name || "Episode " + ep.episode_number,
+          season: ep.season_number,
+          episode: ep.episode_number,
+          overview: ep.overview || undefined,
+          released: ep.air_date ? new Date(ep.air_date).toISOString() : undefined,
+          thumbnail: imageUrl(ep.still_path, "w780"),
+          runtime: ep.runtime ? ep.runtime + " min" : undefined
+        });
+      }
+    }
+  }
+
+  return meta;
+}
+
 async function getMeta(id) {
   const match = id.match(/^7m:(movie|series):(\d+)$/);
   if (!match) return null;
 
   const [, type, tmdbId] = match;
-  const { ld, $ } = await getDetail(
-    type === "movie" ? "movie" : "tv",
-    tmdbId
-  );
 
-  const meta = {
-    id,
-    type,
-    name: ld.name,
-    description: ld.description || undefined,
-    poster: ld.image || undefined,
-    releaseInfo: ld.datePublished
-      ? ld.datePublished.slice(0, 4)
-      : undefined,
-    genres: Array.isArray(ld.genre)
-      ? ld.genre
-      : ld.genre ? [ld.genre] : [],
-    imdbRating: ld.aggregateRating?.ratingValue
-      ? String(ld.aggregateRating.ratingValue)
-      : undefined,
-    director: type === "movie"
-      ? people(ld.director)
-      : undefined,
-    cast: people(ld.actor),
-    runtime: type === "movie"
-      ? (parseRuntime(ld.duration) ? parseRuntime(ld.duration) + " min" : undefined)
-      : undefined,
-    trailers: ld.trailer?.embedUrl
-      ? [{
-          source: ld.trailer.embedUrl,
-          type: "Trailer"
-        }]
-      : []
-  };
+  try {
+    const { ld, $ } = await getDetail(
+      type === "movie" ? "movie" : "tv",
+      tmdbId
+    );
 
-  if (type === "series") {
-    meta.videos = await getSeriesVideos(tmdbId, ld, $);
+    const meta = {
+      id,
+      type,
+      name: ld.name,
+      description: ld.description || undefined,
+      poster: ld.image || undefined,
+      releaseInfo: ld.datePublished ? ld.datePublished.slice(0, 4) : undefined,
+      genres: Array.isArray(ld.genre) ? ld.genre : ld.genre ? [ld.genre] : [],
+      imdbRating: ld.aggregateRating?.ratingValue
+        ? String(ld.aggregateRating.ratingValue)
+        : undefined,
+      director: type === "movie" ? people(ld.director) : undefined,
+      cast: people(ld.actor),
+      runtime: type === "movie"
+        ? (parseRuntime(ld.duration) ? parseRuntime(ld.duration) + " min" : undefined)
+        : undefined,
+      trailers: ld.trailer?.embedUrl
+        ? [{ source: ld.trailer.embedUrl, type: "Trailer" }]
+        : []
+    };
+
+    if (type === "series") {
+      meta.videos = await getSeriesVideos(tmdbId, ld, $);
+    }
+
+    return meta;
+  } catch (error) {
+    console.log("Using TMDB metadata fallback for", tmdbId);
+    return getTmdbMeta(type, tmdbId, id);
   }
-
-  return meta;
 }
 
 const catalogs = [];
