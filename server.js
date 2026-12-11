@@ -30,45 +30,63 @@ async function cached(key, fn) {
   return value;
 }
 
-async function discover(lang, type, page) {
-  const key = `discover:${lang}:${type}:${page}`;
+async function discover(lang, type, page, sort = "newest") {
+  const key = `discover:${lang}:${type}:${sort}:${page}`;
 
   return cached(key, async () => {
     const { data } = await http.get("/api/discover", {
-      params: { lang, type, page }
+      params: { lang, type, page, sort }
     });
     return data;
   });
 }
 
 async function getCatalog(lang, type, skip) {
-  const page = Math.floor(skip / 20) + 1;
+  const pageSize = 20;
 
   if (lang !== "all") {
-    const data = await discover(lang, type, page);
+    const page = Math.floor(skip / pageSize) + 1;
+    const data = await discover(lang, type, page, "newest");
     return (data.items || []).map(item => toMeta(item, lang));
   }
 
+  const pagesNeeded = Math.floor((skip + pageSize - 1) / pageSize) + 1;
+
   const results = await Promise.all(
     LANGUAGES.map(async language => {
-      const data = await discover(language.code, type, page);
-      return (data.items || []).map(item =>
-        toMeta(item, language.code)
+      const pages = await Promise.all(
+        Array.from({ length: pagesNeeded }, (_, i) =>
+          discover(language.code, type, i + 1, "newest")
+        )
+      );
+
+      return pages.flatMap(data =>
+        (data.items || []).map(item => ({
+          item,
+          language: language.code
+        }))
       );
     })
   );
 
   const merged = new Map();
 
-  for (const items of results) {
-    for (const item of items) {
-      if (!merged.has(item.id)) merged.set(item.id, item);
+  for (const entries of results) {
+    for (const entry of entries) {
+      if (!merged.has(entry.item.id)) {
+        merged.set(entry.item.id, entry);
+      }
     }
   }
 
-  return [...merged.values()].sort((a, b) =>
-    (b.releaseInfo || "").localeCompare(a.releaseInfo || "")
-  );
+  return [...merged.values()]
+    .sort((a, b) =>
+      String(b.item.releaseDate || b.item.year || "").localeCompare(
+        String(a.item.releaseDate || a.item.year || "")
+      )
+    )
+    .slice(skip, skip + pageSize)
+    .map(entry => toMeta(entry.item, entry.language));
 }
 
 function toMeta(item, language) {
