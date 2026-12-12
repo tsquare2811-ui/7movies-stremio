@@ -411,7 +411,7 @@ const manifest = {
   version: "1.0.0",
   name: "7Movies",
   description: "7Movies Indian language movie and TV catalogues",
-  resources: ["catalog", "meta"],
+  resources: ["catalog", "meta", "stream"],
   types: ["movie", "series"],
   idPrefixes: ["7m:"],
   catalogs
@@ -451,6 +451,214 @@ builder.defineMetaHandler(async args => {
   } catch (error) {
     console.error("Metadata error:", error.message);
     return { meta: null };
+  }
+});
+
+
+
+const SOOTI_SOURCES = {
+  provider: "httpstreaming",
+  http4khdhub: true,
+  httpHDHub4u: true,
+  httpUHDMovies: true,
+  httpMoviesDrive: true,
+  httpMKVCinemas: true,
+  httpMalluMv: true,
+  httpCineDoze: true
+};
+
+const SOOTI_MIRRORS = [
+  "https://sooti.click",
+  "https://sooti.info",
+  "https://sootiofortheweebs.midnightignite.me"
+];
+
+const SOOTI_QUALITY_MAP = [
+  [/2160p|4k|uhd/i, "4K"],
+  [/1080p|1080/i, "1080p"],
+  [/720p|720/i, "720p"],
+  [/480p|360p|480|360/i, "480p"]
+];
+
+function sootiQuality(stream) {
+  const values = [
+    stream.resolution,
+    stream.quality,
+    String(stream.name || "").split("\n").pop(),
+    stream.title
+  ];
+
+  for (const value of values) {
+    for (const [pattern, label] of SOOTI_QUALITY_MAP) {
+      if (pattern.test(String(value || ""))) return label;
+    }
+  }
+  return "SD";
+}
+
+function sootiProvider(stream) {
+  const title = String(stream.title || "");
+  if (title.includes("|")) {
+    const part = title.split("|").pop().replace(/[^\w\s-]/g, "").trim();
+    if (part && part.length < 25) return part;
+  }
+
+  const provider = String(stream.behaviorHints?.bingeGroup || "")
+    .split("-").pop().toLowerCase();
+
+  const names = {
+    uhdmovies: "UHDMovies",
+    moviesdrive: "MoviesDrive",
+    mkvcinemas: "MKVCinemas",
+    hdhub4u: "HDHub4u",
+    "4khdhub": "4KHDHub",
+    mallumv: "MalluMV",
+    cinedoze: "CineDoze"
+  };
+  return names[provider] || provider;
+}
+
+function sootiSize(stream) {
+  let size = stream.size;
+  if (!size || ["null", "Unknown"].includes(String(size))) {
+    const match = String(stream.title || "").match(/(?:💾\s*)?([\d.]+)\s*(GB|MB|TB)/i);
+    if (match) size = `${match[1]} ${match[2].toUpperCase()}`;
+  }
+  return size ? String(size).trim().replace(/^(\d+\.?\d*)(GB|MB|TB)$/i, "$1 $2") : "";
+}
+
+function sootiFilename(stream) {
+  return String(
+    stream.behaviorHints?.filename ||
+    stream.fullTitle ||
+    String(stream.title || "").split("\n")[0]
+  ).replace(/[🇬🇧🇮🇳🇺🇸💾🔗]/gu, "").trim();
+}
+
+function sootiBuildStreamUrl(url) {
+  if (url.includes("|")) return url;
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    Connection: "keep-alive"
+  };
+  return `${url}|${new URLSearchParams(headers).toString()}`;
+}
+
+async function sootiResolveUrl(url) {
+  const started = Date.now();
+  try {
+    const response = await axios.get(url, {
+      timeout: 20000,
+      maxRedirects: 5,
+      responseType: "stream",
+      validateStatus: status => status >= 200 && status < 400,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
+      }
+    });
+    const finalUrl = response.request?.res?.responseUrl || url;
+    response.data?.destroy();
+    console.log(`[Sooti] URL resolved in ${((Date.now() - started) / 1000).toFixed(2)}s.`);
+    return finalUrl;
+  } catch (error) {
+    console.error(`[Sooti] URL resolution failed: ${error.message}`);
+    return null;
+  }
+}
+
+async function scrapeSooti({ imdbId, type, season, episode }) {
+  if (!imdbId || !["movie", "series"].includes(type)) return [];
+
+  const config = {
+    DebridServices: [SOOTI_SOURCES],
+    Languages: [],
+    Scrapers: [],
+    IndexerScrapers: [],
+    minSize: 0,
+    maxSize: 200,
+    ShowCatalog: false,
+    DebridProvider: "httpstreaming"
+  };
+
+  const encodedConfig = encodeURIComponent(JSON.stringify(config));
+  const path = type === "movie"
+    ? `/stream/movie/${encodeURIComponent(imdbId)}.json`
+    : `/stream/series/${encodeURIComponent(imdbId)}:${season}:${episode}.json`;
+
+  for (const mirror of SOOTI_MIRRORS) {
+    try {
+      const started = Date.now();
+      const response = await axios.get(`${mirror}/${encodedConfig}${path}`, {
+        timeout: 25000,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+          Accept: "application/json"
+        }
+      });
+
+      const streams = response.data?.streams;
+      if (!Array.isArray(streams) || !streams.length) {
+        console.log(`[Sooti] ${mirror}: empty/unexpected response. Status: ${response.status}; type: ${typeof response.data}; body:`, JSON.stringify(response.data).slice(0, 3000));
+        continue;
+      }
+
+      console.log(`[Sooti] ${streams.length} raw streams in ${((Date.now() - started) / 1000).toFixed(2)}s.`);
+      console.log("[Sooti] Raw stream sample:", JSON.stringify(streams.slice(0, 2), null, 2));
+      console.log("[Sooti] Streams with direct URL:", streams.filter(x => x?.url).length);
+
+      const results = await Promise.all(streams.filter(x => x?.url).map(async stream => {
+        const resolvedUrl = await sootiResolveUrl(stream.url);
+        return {
+          name: "Sootio",
+          title: sootiFilename(stream),
+          url: resolvedUrl || sootiBuildStreamUrl(stream.url),
+          quality: sootiQuality(stream),
+          size: sootiSize(stream),
+          source_provider: sootiProvider(stream),
+          provider_id: "sooti"
+        };
+      }));
+
+      if (results.length) {
+        console.log(`[Sooti] Found ${results.length} streams using ${mirror}.`);
+        return results;
+      }
+    } catch (error) {
+      console.error(`[Sooti] Mirror ${mirror} failed: ${error.message}`);
+    }
+  }
+
+  return [];
+}
+
+builder.defineStreamHandler(async args => {
+  try {
+    const id = String(args.id || "");
+    const movie = id.match(/^7m:movie:(\d+)$/);
+    const episode = id.match(/^7m:episode:(\d+):(\d+):(\d+)$/);
+
+    let embedUrl;
+
+    if (movie) {
+      embedUrl = `https://embed.vidrift.net/embed/movie/${movie[1]}`;
+    } else if (episode) {
+      embedUrl = `https://embed.vidrift.net/embed/tv/${episode[1]}/${episode[2]}/${episode[3]}`;
+    } else {
+      return { streams: [] };
+    }
+
+    console.log("[VidRift] Playback:", embedUrl);
+
+    return {
+      streams: [{
+        name: "VidRift",
+        title: "Play with VidRift",
+        externalUrl: embedUrl
+      }]
+    };
+  } catch (error) {
+    console.error("[VidRift] Stream handler error:", error.message);
+    return { streams: [] };
   }
 });
 
